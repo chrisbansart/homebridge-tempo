@@ -1,11 +1,15 @@
 import { API, DynamicPlatformPlugin, Logging, PlatformAccessory, PlatformConfig, Service, Characteristic } from 'homebridge';
 import axios from 'axios';
+import fs from 'fs';
+import path from 'path';
 import moment from 'moment-timezone';
 
 const PLUGIN_NAME = 'homebridge-tempo';
 const PLATFORM_NAME = 'Tempo';
 const VALID_COLORS = new Set(['BLUE', 'WHITE', 'RED']);
-const RETRY_DELAY_MINUTES = 15; // Nouvel essai si la couleur du jour est inconnue
+const RETRY_DELAY_MINUTES = 15; // Nouvel essai si RTE n'a pas fourni les couleurs attendues
+const J1_EXPECTED_HOUR = 11; // Heure à partir de laquelle la couleur du lendemain doit être connue
+const CACHE_FILE = 'homebridge-tempo-cache.json';
 const HTTP_TIMEOUT_MS = 30000;
 
 interface TempoContext {
@@ -21,6 +25,8 @@ class TempoPlatform implements DynamicPlatformPlugin {
   private dataTempo: { [key: string]: string } = {};
   private lastCodeJour: number = 0;
   private lastCodeJourJ1: number = 0; // Nouveau: code couleur pour J+1
+  private dataUpdateTimer: NodeJS.Timeout | undefined;
+  private dataUpdateRunning = false;
 
   private readonly log: Logging;
   private readonly config: PlatformConfig;
@@ -37,16 +43,13 @@ class TempoPlatform implements DynamicPlatformPlugin {
 
     this.api.on('didFinishLaunching', async () => {
       this.initializeAccessories();
-      let todayKnown = false;
-      try {
-        todayKnown = await this.updateTempoData();
+      this.loadCache();
+      // Afficher tout de suite les couleurs déjà connues, sans attendre RTE
+      if (this.getColorCodeForDate(this.getCurrentTempoDate()) !== 0) {
         this.updateTempoDayColor();
-      } catch (error) {
-        this.log.error(`Erreur au démarrage : ${error instanceof Error ? error.message : String(error)}`);
-      } finally {
-        this.scheduleTempoDataUpdate(!todayKnown);
-        this.scheduleTempoDayColorUpdate();
       }
+      this.scheduleTempoDayColorUpdate();
+      await this.refreshTempoData();
     });
   }
 
@@ -149,56 +152,144 @@ private setupAccessoryServices(accessory: PlatformAccessory, data: TempoContext)
   accessory.context.tempo = data;
 }
 
-  private getCurrentSeason(): string {
-    const now = moment().tz('Europe/Paris');
-    const currentYear = now.year();
-    const currentMonth = now.month() + 1;
+  // Saison Tempo d'une date (AAAA-MM-JJ) : du 1er septembre au 31 août
+  private getSeasonForDate(date: string): string {
+    const year = Number(date.slice(0, 4));
+    const month = Number(date.slice(5, 7));
+    return month >= 9 ? `${year}-${year + 1}` : `${year - 1}-${year}`;
+  }
 
-    if (currentMonth >= 9) {
-      return `${currentYear}-${currentYear + 1}`;
-    } else {
-      return `${currentYear - 1}-${currentYear}`;
+  private getNextDate(date: string): string {
+    return moment(date).add(1, 'days').format('YYYY-MM-DD');
+  }
+
+  private getCachePath(): string {
+    return path.join(this.api.user.storagePath(), CACHE_FILE);
+  }
+
+  // Recharge les couleurs enregistrées, pour ne pas les perdre à chaque redémarrage
+  private loadCache(): void {
+    try {
+      const cache: unknown = JSON.parse(fs.readFileSync(this.getCachePath(), 'utf8'));
+      for (const [date, color] of Object.entries(cache as Record<string, unknown>)) {
+        if (typeof color === 'string' && VALID_COLORS.has(color)) {
+          this.dataTempo[date] = color;
+        }
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
+        this.log.warn(`Cache Tempo illisible, ignoré : ${error instanceof Error ? error.message : String(error)}`);
+      }
+    }
+  }
+
+  // Enregistre les couleurs du jour et du lendemain (écriture atomique)
+  private saveCache(): void {
+    const today = this.getCurrentTempoDate();
+    const cache: { [key: string]: string } = {};
+    for (const date of [today, this.getNextDate(today)]) {
+      if (this.dataTempo[date]) {
+        cache[date] = this.dataTempo[date];
+      }
+    }
+    const file = this.getCachePath();
+    const tmp = `${file}.${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(tmp, JSON.stringify(cache));
+      fs.renameSync(tmp, file);
+    } catch (error) {
+      this.log.warn(`Cache Tempo non enregistré : ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 
   /**
    * Récupère les couleurs auprès de RTE et les fusionne dans dataTempo.
-   * Les données déjà connues ne sont jamais effacées : une réponse RTE vide,
-   * incomplète ou invalide (cf. issue #8) ne fait donc plus tout désactiver.
-   * Retourne true si la couleur du jour Tempo courant est connue.
+   * Les données déjà connues ne sont jamais effacées (cf. issue #8).
+   * Retourne true si RTE a bien fourni la couleur du jour Tempo courant et, à partir
+   * de 11h et jusqu'à 6h, si celle du lendemain est connue. Sinon il faut réessayer.
    */
   private async updateTempoData(): Promise<boolean> {
     const now = moment().tz('Europe/Paris').format();
-    try {
-      const season = this.getCurrentSeason();
-      const response = await axios.get<{ values?: unknown }>(
-        `${this.apiEndpoint}?season=${season}`,
-        { timeout: HTTP_TIMEOUT_MS },
-      );
-      const values = response.data?.values;
+    const today = this.getCurrentTempoDate();
+    const tomorrow = this.getNextDate(today);
+    const received = new Set<string>();
 
-      if (values && typeof values === 'object') {
-        let count = 0;
-        for (const [date, color] of Object.entries(values as Record<string, unknown>)) {
-          if (typeof color === 'string' && VALID_COLORS.has(color)) {
-            this.dataTempo[date] = color;
-            count++;
+    // Une seule saison, sauf le 31 août où le lendemain appartient à la saison suivante
+    for (const season of new Set([today, tomorrow].map(date => this.getSeasonForDate(date)))) {
+      try {
+        const response = await axios.get<{ values?: unknown }>(
+          `${this.apiEndpoint}?season=${season}`,
+          { timeout: HTTP_TIMEOUT_MS },
+        );
+        const values = response.data?.values;
+
+        if (values && typeof values === 'object') {
+          for (const [date, color] of Object.entries(values as Record<string, unknown>)) {
+            if (typeof color === 'string' && VALID_COLORS.has(color)) {
+              this.dataTempo[date] = color;
+              received.add(date);
+            }
           }
+        } else {
+          this.log.warn(`[${now}] Réponse RTE invalide (champ "values" absent), données précédentes conservées.`);
         }
-        this.log.info(`[${now}] Tempo data updated (${count} jours reçus).`);
-      } else {
-        this.log.warn(`[${now}] Réponse RTE invalide (champ "values" absent), données précédentes conservées.`);
+      } catch (error) {
+        this.log.error(`Erreur de mise à jour des données Tempo : ${error instanceof Error ? error.message : String(error)}`);
       }
-    } catch (error) {
-      this.log.error(`Erreur de mise à jour des données Tempo : ${error instanceof Error ? error.message : String(error)}`);
     }
 
-    const today = this.getCurrentTempoDate();
-    if (this.getColorCodeForDate(today) === 0) {
-      this.log.warn(`[${now}] Couleur du jour ${today} inconnue, nouvel essai dans ${RETRY_DELAY_MINUTES} min.`);
+    this.log.info(`[${now}] Tempo data updated (${received.size} jours reçus).`);
+    if (received.size > 0) {
+      this.saveCache();
+    }
+
+    // L'heure a pu passer 6h pendant l'appel : on vérifie par rapport au jour Tempo actuel
+    const currentDay = this.getCurrentTempoDate();
+    const nextDay = this.getNextDate(currentDay);
+    if (!received.has(currentDay)) {
+      const known = this.getColorCodeForDate(currentDay) !== 0;
+      this.log.warn(`[${now}] Couleur du jour ${currentDay} absente de la réponse RTE` +
+        `${known ? ' (couleur déjà connue conservée)' : ''}, nouvel essai dans ${RETRY_DELAY_MINUTES} min au plus.`);
+      return false;
+    }
+
+    const hour = moment().tz('Europe/Paris').hour();
+    const j1Expected = hour >= J1_EXPECTED_HOUR || hour < 6;
+    if (j1Expected && this.getColorCodeForDate(nextDay) === 0) {
+      this.log.warn(`[${now}] Couleur du lendemain ${nextDay} inconnue, nouvel essai dans ${RETRY_DELAY_MINUTES} min au plus.`);
       return false;
     }
     return true;
+  }
+
+  // Interroge RTE, met à jour les contacteurs puis programme l'appel suivant (un seul minuteur actif)
+  private async refreshTempoData(isRetry = false): Promise<void> {
+    if (this.dataUpdateRunning) {
+      return;
+    }
+    this.dataUpdateRunning = true;
+    if (this.dataUpdateTimer) {
+      clearTimeout(this.dataUpdateTimer);
+      this.dataUpdateTimer = undefined;
+    }
+
+    let success = false;
+    try {
+      success = await this.updateTempoData();
+      // Lors d'un nouvel essai, ne rien republier (ni journaliser) si aucune couleur n'a changé
+      const today = this.getCurrentTempoDate();
+      const changed = this.getColorCodeForDate(today) !== this.lastCodeJour
+        || this.getColorCodeForDate(this.getNextDate(today)) !== this.lastCodeJourJ1;
+      if (!isRetry || changed) {
+        this.updateTempoDayColor();
+      }
+    } catch (error) {
+      this.log.error(`Erreur lors de la mise à jour Tempo : ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      this.dataUpdateRunning = false;
+      // Toujours reprogrammer, même en cas d'erreur, pour ne jamais arrêter les mises à jour
+      this.scheduleTempoDataUpdate(!success);
+    }
   }
 
 private updateTempoDayColor(): void {
@@ -292,26 +383,17 @@ private updateTempoDayColor(): void {
       nextUpdate = moment().tz('Europe/Paris').startOf('day').add(1, 'days').add(updateHours[0], 'hours');
     }
 
+    let isRetry = false;
     if (retrySoon) {
       const retryAt = now.clone().add(RETRY_DELAY_MINUTES, 'minutes');
       if (retryAt.isBefore(nextUpdate)) {
         nextUpdate = retryAt;
+        isRetry = true;
       }
     }
 
     const timeUntilNextUpdate = nextUpdate.diff(now);
-    setTimeout(async () => {
-      let todayKnown = false;
-      try {
-        todayKnown = await this.updateTempoData();
-        this.updateTempoDayColor();
-      } catch (error) {
-        this.log.error(`Erreur lors de la mise à jour programmée : ${error instanceof Error ? error.message : String(error)}`);
-      } finally {
-        // Toujours reprogrammer, même en cas d'erreur, pour ne jamais arrêter les mises à jour
-        this.scheduleTempoDataUpdate(!todayKnown);
-      }
-    }, timeUntilNextUpdate);
+    this.dataUpdateTimer = setTimeout(() => this.refreshTempoData(isRetry), timeUntilNextUpdate);
   }
 
   private isCurrentTimeHC(): boolean {
@@ -338,6 +420,10 @@ private scheduleTempoDayColorUpdate(): void {
   setTimeout(() => {
     this.updateTempoDayColor();
     this.scheduleTempoDayColorUpdate();
+    // Changement de jour à 6h : si la couleur est inconnue, interroger RTE sans attendre 7h
+    if (this.lastCodeJour === 0) {
+      this.refreshTempoData();
+    }
   }, timeUntilNextUpdate);
 }
 
